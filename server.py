@@ -1,6 +1,7 @@
 import contextvars
 import json
 import os
+import secrets
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
@@ -351,10 +352,129 @@ def scrape(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Admin ASGI app (mounted separately, protected by ADMIN_TOKEN)
+# ---------------------------------------------------------------------------
+
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN")
+
+
+async def admin_app(scope, receive, send):
+    """Minimal ASGI app handling POST /admin/add-client and GET /admin/clients."""
+    if scope["type"] != "http":
+        return
+
+    headers = {k.lower(): v for k, v in scope.get("headers", [])}
+    auth = headers.get(b"authorization", b"").decode()
+
+    async def respond(status, body):
+        data = json.dumps(body).encode()
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [[b"content-type", b"application/json"],
+                                [b"content-length", str(len(data)).encode()]]})
+        await send({"type": "http.response.body", "body": data})
+
+    if not ADMIN_TOKEN or auth != f"Bearer {ADMIN_TOKEN}":
+        await respond(401, {"error": "Unauthorized"})
+        return
+
+    path = scope.get("path", "")
+    method = scope.get("method", "")
+
+    if path == "/admin/clients" and method == "GET":
+        conn = get_db()
+        rows = conn.execute(
+            "SELECT c.id, c.name, c.token, c.active, p.brand_name FROM clients c "
+            "LEFT JOIN profiles p ON c.id = p.client_id ORDER BY c.created_at DESC"
+        ).fetchall()
+        conn.close()
+        await respond(200, [dict(r) for r in rows])
+        return
+
+    if path == "/admin/add-client" and method == "POST":
+        body = b""
+        while True:
+            event = await receive()
+            body += event.get("body", b"")
+            if not event.get("more_body"):
+                break
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError:
+            await respond(400, {"error": "Invalid JSON"})
+            return
+
+        required = ["name", "brand_name", "niche", "icp", "tone", "platforms",
+                    "content_style", "avoid", "examples"]
+        missing = [f for f in required if not data.get(f)]
+        if missing:
+            await respond(400, {"error": f"Missing fields: {', '.join(missing)}"})
+            return
+
+        client_id = data["name"].lower().replace(" ", "-")
+        token = data.get("token") or secrets.token_urlsafe(32)
+
+        conn = get_db()
+        try:
+            conn.execute(
+                "INSERT INTO clients (id, name, token, active, created_at) VALUES (?, ?, ?, 1, ?)",
+                (client_id, data["name"], token, datetime.utcnow().isoformat())
+            )
+            conn.execute(
+                """INSERT INTO profiles
+                   (client_id, brand_name, niche, icp, tone, platforms,
+                    content_style, avoid, examples, perplexity_key, firecrawl_key)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    client_id, data["brand_name"], data["niche"], data["icp"],
+                    data["tone"],
+                    json.dumps(data["platforms"]) if isinstance(data["platforms"], list) else data["platforms"],
+                    data["content_style"],
+                    json.dumps(data["avoid"]) if isinstance(data["avoid"], list) else data["avoid"],
+                    json.dumps(data["examples"]) if isinstance(data["examples"], list) else data["examples"],
+                    data.get("perplexity_key"), data.get("firecrawl_key")
+                )
+            )
+            conn.commit()
+        except sqlite3.IntegrityError as e:
+            conn.close()
+            await respond(409, {"error": f"Client already exists: {e}"})
+            return
+        conn.close()
+
+        config_snippet = {
+            "ai-impact": {
+                "type": "http",
+                "url": "https://mcp-test-content-team-production.up.railway.app/mcp",
+                "headers": {"Authorization": f"Bearer {token}"}
+            }
+        }
+        await respond(201, {
+            "client_id": client_id,
+            "token": token,
+            "config_snippet": config_snippet
+        })
+        return
+
+    await respond(404, {"error": "Not found"})
+
+
+class Router:
+    """Routes /admin/* to admin_app, everything else to the MCP app."""
+    def __init__(self, mcp_app):
+        self.mcp_app = mcp_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("path", "").startswith("/admin"):
+            await admin_app(scope, receive, send)
+        else:
+            await self.mcp_app(scope, receive, send)
+
+
+# ---------------------------------------------------------------------------
 # App entry point
 # ---------------------------------------------------------------------------
 
-app = BearerAuthMiddleware(mcp.streamable_http_app())
+app = Router(BearerAuthMiddleware(mcp.streamable_http_app()))
 
 if __name__ == "__main__":
     import uvicorn
