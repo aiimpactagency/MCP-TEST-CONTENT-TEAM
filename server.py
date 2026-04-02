@@ -75,6 +75,37 @@ def init_db():
         );
     """)
     conn.commit()
+
+    # Auto-seed test client if DB is empty and env var is set
+    if os.getenv("SEED_TEST_CLIENT") == "true":
+        count = conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
+        if count == 0:
+            token = os.getenv("SEED_TEST_TOKEN", "ai-impact-local-test")
+            conn.execute(
+                "INSERT INTO clients (id, name, token, active, created_at) VALUES (?, ?, ?, 1, ?)",
+                ("ai-impact-test", "The AI Impact (Test)", token, datetime.utcnow().isoformat())
+            )
+            conn.execute(
+                """INSERT INTO profiles
+                   (client_id, brand_name, niche, icp, tone, platforms, content_style, avoid, examples)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    "ai-impact-test",
+                    "The AI Impact",
+                    "Practical AI education and automation for business owners and marketers",
+                    "Solopreneurs, SMB owners, and marketing professionals aged 28-45 who want to use AI practically in their business without the hype. They are action-oriented, time-poor, and skeptical of overpromised AI tools.",
+                    "Direct, no-hype, utility-first. Practical over theoretical. Confident without being arrogant. Like a smart friend who actually uses these tools, not a guru selling a course.",
+                    json.dumps(["linkedin", "tiktok", "newsletter"]),
+                    "Short punchy sentences. Lead with the result or the insight, not the setup. Educational with personality. Real examples over hypothetical ones. Never use the word 'leverage'.",
+                    json.dumps(["hype language (game-changer, revolutionary, unlock your potential)", "corporate jargon", "excessive hashtags", "vague takeaways with no actionable step", "starting posts with 'I' on LinkedIn"]),
+                    json.dumps([
+                        "Most people use AI like a search engine. They ask it questions and accept whatever comes back. The people getting real results treat it like a junior team member — they brief it properly, check its work, and iterate.",
+                        "We tested 6 AI tools for content research last month. 4 of them were slower than just doing it manually. Here's what actually saved us time."
+                    ])
+                )
+            )
+            conn.commit()
+
     conn.close()
 
 
