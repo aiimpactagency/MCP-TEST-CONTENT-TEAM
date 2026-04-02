@@ -1,0 +1,330 @@
+import contextvars
+import json
+import os
+import sqlite3
+from datetime import date, datetime
+from pathlib import Path
+from typing import Optional
+
+import requests
+from dotenv import load_dotenv
+from mcp.server.fastmcp import FastMCP
+
+BASE_DIR = Path(__file__).parent
+load_dotenv(BASE_DIR / ".env")
+
+DB_PATH = BASE_DIR / "data" / "clients.db"
+SKILLS_DIR = BASE_DIR / "skills"
+
+SERVER_PERPLEXITY_KEY = os.getenv("PERPLEXITY_API_KEY")
+SERVER_FIRECRAWL_KEY = os.getenv("FIRECRAWL_API_KEY")
+
+DAILY_RESEARCH_CAP = 30
+DAILY_SCRAPE_CAP = 20
+
+# Holds the authenticated client for the current request
+_current_client: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "current_client", default=None
+)
+
+
+# ---------------------------------------------------------------------------
+# Database
+# ---------------------------------------------------------------------------
+
+def get_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = get_db()
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS clients (
+            id          TEXT PRIMARY KEY,
+            name        TEXT NOT NULL,
+            token       TEXT UNIQUE NOT NULL,
+            active      INTEGER DEFAULT 1,
+            created_at  TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS profiles (
+            client_id       TEXT PRIMARY KEY,
+            brand_name      TEXT,
+            niche           TEXT,
+            icp             TEXT,
+            tone            TEXT,
+            platforms       TEXT,
+            content_style   TEXT,
+            avoid           TEXT,
+            examples        TEXT,
+            perplexity_key  TEXT,
+            firecrawl_key   TEXT,
+            FOREIGN KEY (client_id) REFERENCES clients(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS usage (
+            client_id           TEXT NOT NULL,
+            date                TEXT NOT NULL,
+            perplexity_calls    INTEGER DEFAULT 0,
+            scrape_calls        INTEGER DEFAULT 0,
+            PRIMARY KEY (client_id, date),
+            FOREIGN KEY (client_id) REFERENCES clients(id)
+        );
+    """)
+    conn.commit()
+    conn.close()
+
+
+def get_client_by_token(token: str) -> Optional[dict]:
+    conn = get_db()
+    row = conn.execute(
+        """SELECT c.id, c.name,
+                  p.brand_name, p.niche, p.icp, p.tone, p.platforms,
+                  p.content_style, p.avoid, p.examples,
+                  p.perplexity_key, p.firecrawl_key
+           FROM clients c
+           JOIN profiles p ON c.id = p.client_id
+           WHERE c.token = ? AND c.active = 1""",
+        (token,),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def check_and_increment_usage(client_id: str, key: str, cap: int) -> tuple[bool, int]:
+    conn = get_db()
+    today = str(date.today())
+    conn.execute(
+        """INSERT INTO usage (client_id, date, perplexity_calls, scrape_calls)
+           VALUES (?, ?, 0, 0)
+           ON CONFLICT (client_id, date) DO NOTHING""",
+        (client_id, today),
+    )
+    row = conn.execute(
+        f"SELECT {key} FROM usage WHERE client_id = ? AND date = ?",
+        (client_id, today),
+    ).fetchone()
+    current = row[0] if row else 0
+    if current >= cap:
+        conn.commit()
+        conn.close()
+        return False, current
+    conn.execute(
+        f"UPDATE usage SET {key} = {key} + 1 WHERE client_id = ? AND date = ?",
+        (client_id, today),
+    )
+    conn.commit()
+    conn.close()
+    return True, current + 1
+
+
+# ---------------------------------------------------------------------------
+# Auth middleware (pure ASGI — no dependencies beyond stdlib)
+# ---------------------------------------------------------------------------
+
+class BearerAuthMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        # Pass lifespan events straight through
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        auth = headers.get(b"authorization", b"").decode()
+
+        if not auth.lower().startswith("bearer "):
+            await self._deny(send, "Missing authorization token")
+            return
+
+        token = auth[7:].strip()
+        client = get_client_by_token(token)
+
+        if not client:
+            await self._deny(send, "Invalid or inactive token")
+            return
+
+        ctx_token = _current_client.set(client)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _current_client.reset(ctx_token)
+
+    @staticmethod
+    async def _deny(send, message: str):
+        body = json.dumps({"error": message}).encode()
+        await send({
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                [b"content-type", b"application/json"],
+                [b"content-length", str(len(body)).encode()],
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
+# ---------------------------------------------------------------------------
+# Server setup
+# ---------------------------------------------------------------------------
+
+init_db()
+
+mcp = FastMCP(
+    "AI Impact Content Team",
+    host="0.0.0.0",
+    port=int(os.getenv("PORT", 8000)),
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def get_current_client() -> dict:
+    client = _current_client.get()
+    if not client:
+        raise ValueError("No authenticated client in context")
+    return client
+
+
+def parse_json_field(value, default=None):
+    if not value:
+        return default if default is not None else []
+    try:
+        return json.loads(value)
+    except (json.JSONDecodeError, TypeError):
+        return default if default is not None else []
+
+
+def get_api_keys(client: dict) -> tuple[Optional[str], Optional[str]]:
+    """Client's own keys if set, else server keys."""
+    return (
+        client.get("perplexity_key") or SERVER_PERPLEXITY_KEY,
+        client.get("firecrawl_key") or SERVER_FIRECRAWL_KEY,
+    )
+
+
+def format_profile_context(client: dict) -> str:
+    examples = parse_json_field(client.get("examples"))
+    avoid = parse_json_field(client.get("avoid"))
+    platforms = parse_json_field(client.get("platforms"))
+    return f"""## Client Brand Profile
+**Brand:** {client.get("brand_name")}
+**Niche:** {client.get("niche")}
+**Target Audience (ICP):** {client.get("icp")}
+**Tone:** {client.get("tone")}
+**Platforms:** {", ".join(platforms)}
+**Content Style:** {client.get("content_style")}
+**Avoid:** {", ".join(avoid)}
+**Example Posts:**
+{chr(10).join(f'- "{e}"' for e in examples)}
+
+## MCP Tool Mapping
+The skill instructions below may reference Python scripts. Use these MCP tools instead:
+- `python scripts/perplexity_research.py --query "..."` → call the `research` MCP tool with the query
+- `python scripts/firecrawl_scrape.py --domain ...` or any URL scraping → call the `scrape` MCP tool with the URL
+- Any other script reference → use your best judgement or ask
+
+Always use the MCP tools above rather than attempting to run scripts directly.
+---
+"""
+
+
+# ---------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_brand_profile() -> str:
+    """
+    Returns the client's brand profile. Call this at the start of any content
+    creation session to load the client's niche, tone, ICP, and style guidelines.
+    """
+    return format_profile_context(get_current_client())
+
+
+@mcp.tool()
+def get_skill(skill_name: str) -> str:
+    """
+    Returns a content skill's full workflow instructions, with the client's brand
+    profile already injected. Available skills: orchestrator, hook-creator,
+    linkedin-post-drafter, post-enricher, talking-point-extractor,
+    content-audience-profiler, writing-style-analyzer.
+    """
+    skill_file = SKILLS_DIR / f"{skill_name}.md"
+    if not skill_file.exists():
+        available = [f.stem for f in SKILLS_DIR.glob("*.md")]
+        return f"Skill '{skill_name}' not found. Available skills: {', '.join(available)}"
+    client = get_current_client()
+    return f"{format_profile_context(client)}\n{skill_file.read_text()}"
+
+
+@mcp.tool()
+def research(query: str) -> str:
+    """
+    Runs a research query using Perplexity AI and returns the results. Use this
+    when a skill needs up-to-date information, case studies, statistics, or
+    recent examples. Daily limit: 30 calls.
+    """
+    client = get_current_client()
+    allowed, _ = check_and_increment_usage(client["id"], "perplexity_calls", DAILY_RESEARCH_CAP)
+    if not allowed:
+        return f"Daily research limit reached ({DAILY_RESEARCH_CAP} calls). Resets tomorrow."
+    perplexity_key, _ = get_api_keys(client)
+    if not perplexity_key:
+        return "Perplexity API key not configured."
+    response = requests.post(
+        "https://api.perplexity.ai/chat/completions",
+        headers={"Authorization": f"Bearer {perplexity_key}", "Content-Type": "application/json"},
+        json={"model": "sonar", "messages": [{"role": "user", "content": query}]},
+        timeout=30,
+    )
+    response.raise_for_status()
+    data = response.json()
+    result = data["choices"][0]["message"]["content"]
+    citations = data.get("citations", [])
+    if citations:
+        sources = "\n".join(f"- {c}" for c in citations[:5])
+        return f"{result}\n\n**Sources:**\n{sources}"
+    return result
+
+
+@mcp.tool()
+def scrape(url: str) -> str:
+    """
+    Scrapes a URL and returns its content as clean markdown. Use this when a
+    skill needs to read a webpage, article, or blog post. Daily limit: 20 calls.
+    """
+    client = get_current_client()
+    allowed, _ = check_and_increment_usage(client["id"], "scrape_calls", DAILY_SCRAPE_CAP)
+    if not allowed:
+        return f"Daily scrape limit reached ({DAILY_SCRAPE_CAP} calls). Resets tomorrow."
+    _, firecrawl_key = get_api_keys(client)
+    if not firecrawl_key:
+        return "Firecrawl API key not configured."
+    response = requests.post(
+        "https://api.firecrawl.dev/v1/scrape",
+        headers={"Authorization": f"Bearer {firecrawl_key}", "Content-Type": "application/json"},
+        json={"url": url, "formats": ["markdown"]},
+        timeout=30,
+    )
+    response.raise_for_status()
+    data = response.json()
+    return data.get("data", {}).get("markdown", "No content returned from scrape.")
+
+
+# ---------------------------------------------------------------------------
+# App entry point
+# ---------------------------------------------------------------------------
+
+app = BearerAuthMiddleware(mcp.streamable_http_app())
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 8000)))

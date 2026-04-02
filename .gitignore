@@ -1,0 +1,16 @@
+# Environment variables — never commit
+.env
+
+# SQLite database — contains client tokens and usage data
+data/clients.db
+
+# Client profile data (runtime state)
+data/client_profile.json
+config/client_profile.json
+
+# Runtime directories
+__pycache__/
+*.pyc
+venv/
+profiles/
+content/
