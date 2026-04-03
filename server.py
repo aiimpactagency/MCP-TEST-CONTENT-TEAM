@@ -390,6 +390,44 @@ async def admin_app(scope, receive, send):
         await respond(200, [dict(r) for r in rows])
         return
 
+    if path == "/admin/update-client" and method == "PATCH":
+        body = b""
+        while True:
+            event = await receive()
+            body += event.get("body", b"")
+            if not event.get("more_body"):
+                break
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError:
+            await respond(400, {"error": "Invalid JSON"})
+            return
+
+        client_id = data.get("client_id")
+        if not client_id:
+            await respond(400, {"error": "Missing client_id"})
+            return
+
+        updates = {k: data[k] for k in ("perplexity_key", "firecrawl_key") if k in data}
+        if not updates:
+            await respond(400, {"error": "No updatable fields provided. Supported: perplexity_key, firecrawl_key"})
+            return
+
+        set_clause = ", ".join(f"{k} = ?" for k in updates)
+        conn = get_db()
+        cursor = conn.execute(
+            f"UPDATE profiles SET {set_clause} WHERE client_id = ?",
+            list(updates.values()) + [client_id]
+        )
+        if cursor.rowcount == 0:
+            conn.close()
+            await respond(404, {"error": f"Client '{client_id}' not found"})
+            return
+        conn.commit()
+        conn.close()
+        await respond(200, {"client_id": client_id, "updated": list(updates.keys())})
+        return
+
     if path == "/admin/add-client" and method == "POST":
         body = b""
         while True:
@@ -442,10 +480,22 @@ async def admin_app(scope, receive, send):
         conn.close()
 
         config_snippet = {
-            "ai-impact": {
+            "claude_code": {
                 "type": "http",
                 "url": "https://mcp-test-content-team-production.up.railway.app/mcp",
                 "headers": {"Authorization": f"Bearer {token}"}
+            },
+            "claude_desktop_windows": {
+                "command": "cmd",
+                "args": ["/c", "npx", "-y", "mcp-remote",
+                         "https://mcp-test-content-team-production.up.railway.app/mcp",
+                         "--header", f"Authorization: Bearer {token}"]
+            },
+            "claude_desktop_mac": {
+                "command": "npx",
+                "args": ["-y", "mcp-remote",
+                         "https://mcp-test-content-team-production.up.railway.app/mcp",
+                         "--header", f"Authorization: Bearer {token}"]
             }
         }
         await respond(201, {
